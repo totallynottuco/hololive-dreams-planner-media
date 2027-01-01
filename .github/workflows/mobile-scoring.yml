@@ -1,0 +1,99 @@
+name: Update Mobile scoring
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Initialize when the feed branch does not exist
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: mobile-scoring
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    outputs:
+      changed: ${{ steps.generate.outputs.changed }}
+      head: ${{ steps.restore.outputs.head }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify the latest signed snapshot
+        id: restore
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+        run: node scripts/mobile-scoring/hosted-feed.mjs restore "$RUNNER_TEMP/prior.json" "$BOOTSTRAP"
+      - name: Prepare the chart reader and game tables
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          python -m pip install 'httpx[http2]==0.28.1' cryptography tqdm
+          python -m pip install --no-deps git+https://github.com/HolodoriDB/holodori-asset-tools.git@13f150fe9dfbd367be53e5ea1c0a4ceb258b74f2
+          git clone --quiet --depth 1 --branch main https://github.com/HolodoriDB/holodori-db-eng-diff.git "$RUNNER_TEMP/database"
+      - name: Verify game rules and chart coverage
+        id: generate
+        env:
+          PRIOR: ${{ steps.restore.outputs.prior }}
+        run: node scripts/mobile-scoring/build-hosted.mjs "$RUNNER_TEMP/database" "$RUNNER_TEMP/charts" "$PRIOR" "$RUNNER_TEMP/candidate.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: steps.generate.outputs.changed == 'true'
+        id: upload
+        with:
+          name: scoring-candidate
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: build
+    if: needs.build.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: scoring-candidate
+          path: ${{ runner.temp }}/verified
+      - name: Verify coverage and sign
+        id: sign
+        env:
+          MOBILE_SCORING_SIGNING_KEY: ${{ secrets.MOBILE_SCORING_SIGNING_KEY }}
+          HEAD_ID: ${{ needs.build.outputs.head }}
+        run: node scripts/mobile-scoring/hosted-feed.mjs sign "$RUNNER_TEMP/verified/candidate.json" "$HEAD_ID"
+      - name: Replace only the generated scoring branch
+        env:
+          HEAD_ID: ${{ needs.build.outputs.head }}
+          PAYLOAD: ${{ steps.sign.outputs.file }}
+          REVISION: ${{ steps.sign.outputs.revision }}
+        run: |
+          if [ "$HEAD_ID" = empty ]; then HEAD_ID=''; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_INDEX_FILE="$RUNNER_TEMP/scoring.index"
+          git read-tree --empty
+          git add -- latest.json "$PAYLOAD"
+          snapshot=$(git commit-tree "$(git write-tree)" -m "Mobile scoring revision $REVISION")
+          git push --force-with-lease="refs/heads/mobile-scoring:$HEAD_ID" origin "$snapshot:refs/heads/mobile-scoring"
+      - name: Remove temporary candidate
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
