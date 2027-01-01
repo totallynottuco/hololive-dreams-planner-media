@@ -4,9 +4,10 @@ import {execFileSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {build} from 'esbuild';
 
-const compact=error=>String(error?.message??error).replace(/\s+/g,' ').slice(0,300);
+const compact=error=>String(error?.message??error).replace(/https?:\/\/[^\s'"]+/g,'[URL]').replace(/\s+/g,' ').slice(-420);
 const json=async file=>JSON.parse(await fs.readFile(file,'utf8'));
 const run=(tool,args,timeout=30000)=>execFileSync(tool,args,{timeout,windowsHide:true,stdio:'pipe',encoding:'utf8'}).trim();
 const downloaderCommit='13f150fe9dfbd367be53e5ea1c0a4ceb258b74f2';
@@ -32,7 +33,15 @@ async function generate(){
     ].join(';')]);
     if(installed!==downloaderCommit)throw Error('Install the reviewed chart downloader revision.');
     await fs.mkdir(charts,{recursive:true});
-    download('(?!)',1); // Fetch only a fresh catalog, even if the work directory is reused.
+    for(let attempt=0;;attempt++){
+      try{download('(?!)',1);break;} // Request only the game catalog.
+      catch(error){
+        if(attempt===2)throw error;
+        console.warn('Retrying catalog check. '+compact(error.stderr||error));
+        await fs.rm(catalog,{force:true});
+        await delay(3000*(attempt+1));
+      }
+    }
   }
   const {revisionId,resources}=await json(catalog);
   if(!Number.isSafeInteger(revisionId)||revisionId<1||!Array.isArray(resources))throw Error('Invalid official asset catalog.');
