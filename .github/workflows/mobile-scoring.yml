@@ -8,6 +8,10 @@ on:
         description: Initialize when the feed branch does not exist
         type: boolean
         default: false
+      verify_all:
+        description: Recheck all chart files even if the catalogs are unchanged
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -30,9 +34,6 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.12'
       - name: Verify the latest signed snapshot
         id: restore
         env:
@@ -41,13 +42,12 @@ jobs:
       - name: Prepare the chart reader and game tables
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
-          python -m pip install 'httpx[http2]==0.28.1' cryptography tqdm
-          python -m pip install --no-deps git+https://github.com/HolodoriDB/holodori-asset-tools.git@13f150fe9dfbd367be53e5ea1c0a4ceb258b74f2
           git clone --quiet --depth 1 --branch main https://github.com/HolodoriDB/holodori-db-eng-diff.git "$RUNNER_TEMP/database"
       - name: Verify game rules and chart coverage
         id: generate
         env:
           PRIOR: ${{ steps.restore.outputs.prior }}
+          VERIFY_ALL: ${{ inputs.verify_all }}
         run: node scripts/mobile-scoring/build-hosted.mjs "$RUNNER_TEMP/database" "$RUNNER_TEMP/charts" "$PRIOR" "$RUNNER_TEMP/candidate.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: steps.generate.outputs.changed == 'true'
